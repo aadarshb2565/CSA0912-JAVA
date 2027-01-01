@@ -14,7 +14,9 @@ import com.flowcity.contract.RoadGraph;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -248,6 +250,55 @@ public class OsmParser {
                 DEFAULT_PARKING_CAPACITY, signalisedNodeIds.contains(nid)));
         }
 
+        // --- Build OD pairs ---
+        List<OdPair> odPairs = new ArrayList<>();
+        boolean needDefault = true;
+        
+        if (!odPairs.isEmpty()) {
+            Set<String> nodeIds = new HashSet<>();
+            for (Node n : nodes) nodeIds.add(n.id());
+            needDefault = false;
+            for (OdPair od : odPairs) {
+                if (!nodeIds.contains(od.origin()) || !nodeIds.contains(od.dest()) || od.origin().equals(od.dest())) {
+                    needDefault = true;
+                    break;
+                }
+            }
+        }
+        
+        if (needDefault) {
+            // Pick a = node with min x, b = node with max x (tie-break by id)
+            Node a = null, b = null;
+            for (Node n : nodes) {
+                if (a == null || n.x() < a.x() - 1e-9 || (Math.abs(n.x() - a.x()) < 1e-9 && n.id().compareTo(a.id()) < 0)) a = n;
+                if (b == null || n.x() > b.x() + 1e-9 || (Math.abs(n.x() - b.x()) < 1e-9 && n.id().compareTo(b.id()) < 0)) b = n;
+            }
+            odPairs = List.of(new OdPair(a.id(), b.id(), 0.6), new OdPair(b.id(), a.id(), 0.4));
+            
+            // Assert reachability using BFS over usable edges
+            Map<String, List<String>> adj = new HashMap<>();
+            for (Edge e : edges) adj.computeIfAbsent(e.from(), k -> new ArrayList<>()).add(e.to());
+            Set<String> visited = new HashSet<>();
+            Deque<String> queue = new ArrayDeque<>();
+            queue.add(a.id());
+            visited.add(a.id());
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                for (String nb : adj.getOrDefault(cur, List.of())) {
+                    if (!visited.contains(nb)) {
+                        visited.add(nb);
+                        queue.add(nb);
+                    }
+                }
+            }
+            if (!visited.contains(b.id())) {
+                throw new IllegalStateException("OD pair " + a.id() + " -> " + b.id() + " is not reachable over usable edges");
+            }
+        }
+        
+        double defaultDemandVph = 3400.0;
+        double defaultTheta = 4.0;
+        
         // --- Bounds over graph nodes ---
         double minX = Double.MAX_VALUE, minY = Double.MAX_VALUE;
         double maxX = -Double.MAX_VALUE, maxY = -Double.MAX_VALUE;
@@ -265,8 +316,8 @@ public class OsmParser {
 
         return new RoadGraph(
             "riverside", "Riverside", "© OpenStreetMap contributors",
-            List.copyOf(nodes), List.copyOf(edges), List.copyOf(List.of()),
-            4000.0, 4.0, bounds);
+            List.copyOf(nodes), List.copyOf(edges), List.copyOf(odPairs),
+            defaultDemandVph, defaultTheta, bounds);
     }
 
     /** Splits a way's node list at shared (intersection) nodes. */
