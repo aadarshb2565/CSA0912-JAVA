@@ -1,0 +1,29 @@
+{
+  "mapId": "braess",
+  "name": "Braess Paradox",
+  "attribution": "\u00A9 OpenStreetMap contributors",
+  "defaultDemandVph": 4000.0,
+  "defaultTheta": 4.0,
+  "worldBounds": {
+    "minX": 0.0,
+    "minY": 0.0,
+    "maxX": 7800.0,
+    "maxY": 3640.0
+  },
+  "nodes": [
+    {"id": "S", "x": 0.0, "y": 1820.0, "name": "S", "parkingCapacity": 60, "signalised": true},
+    {"id": "V", "x": 3900.0, "y": 312.0, "name": "V", "parkingCapacity": 60, "signalised": true},
+    {"id": "W", "x": 3900.0, "y": 3328.0, "name": "W", "parkingCapacity": 60, "signalised": true},
+    {"id": "T", "x": 7800.0, "y": 1820.0, "name": "T", "parkingCapacity": 60, "signalised": true}
+  ],
+  "edges": [
+    {"id": "SV", "from": "S", "to": "V", "name": "SV", "polyline": [[0.0, 1820.0], [3900.0, 312.0]], "lengthM": 3900.0, "lanes": 2, "kph": 70.0, "latency": {"type": "Linear", "divisor": 150.0}, "state": "OPEN"},
+    {"id": "VT", "from": "V", "to": "T", "name": "VT", "polyline": [[3900.0, 312.0], [7800.0, 1820.0]], "lengthM": 3900.0, "lanes": 3, "kph": 50.0, "latency": {"type": "Constant", "t0Min": 18.0}, "state": "OPEN"},
+    {"id": "SW", "from": "S", "to": "W", "name": "SW", "polyline": [[0.0, 1820.0], [3900.0, 3328.0]], "lengthM": 3900.0, "lanes": 3, "kph": 50.0, "latency": {"type": "Constant", "t0Min": 18.0}, "state": "OPEN"},
+    {"id": "WT", "from": "W", "to": "T", "name": "WT", "polyline": [[3900.0, 3328.0], [7800.0, 1820.0]], "lengthM": 3900.0, "lanes": 2, "kph": 70.0, "latency": {"type": "Linear", "divisor": 150.0}, "state": "OPEN"},
+    {"id": "VW", "from": "V", "to": "W", "name": "Midspan Connector", "polyline": [[3900.0, 312.0], [3900.0, 3328.0]], "lengthM": 3016.0, "lanes": 2, "kph": 90.0, "latency": {"type": "Constant", "t0Min": 0.5}, "state": "OPEN"}
+  ],
+  "odPairs": [
+    {"origin": "S", "dest": "T", "share": 1.0}
+  ]
+}
