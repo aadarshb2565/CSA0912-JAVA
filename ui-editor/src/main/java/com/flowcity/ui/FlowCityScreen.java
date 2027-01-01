@@ -17,8 +17,10 @@ import com.badlogic.gdx.utils.viewport.Viewport;
 import com.badlogic.gdx.graphics.g2d.BitmapFont;
 import com.badlogic.gdx.graphics.g2d.GlyphLayout;
 import com.badlogic.gdx.graphics.g2d.SpriteBatch;
+import com.badlogic.gdx.graphics.glutils.HdpiUtils;
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
 import com.badlogic.gdx.math.MathUtils;
+import com.badlogic.gdx.math.Matrix4;
 import com.badlogic.gdx.math.Rectangle;
 import com.badlogic.gdx.math.Vector2;
 import com.badlogic.gdx.math.Vector3;
@@ -52,6 +54,7 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -82,9 +85,10 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     // ---- Camera / viewport ----
     private final OrthographicCamera camera = new OrthographicCamera();
     private final Viewport viewport = new FitViewport(1920, 1080, camera);
+    private final Matrix4 hudMatrix = new Matrix4();
     private float cameraZoom = 1.0f; // px/m multiplier
-    private final float MIN_ZOOM = 0.05f;
-    private final float MAX_ZOOM = 5.0f;
+    private final float MIN_ZOOM = 0.02f;
+    private final float MAX_ZOOM = 50.0f;
 
     // ---- Rendering resources ----
     private final ShapeRenderer shapes = new ShapeRenderer();
@@ -97,6 +101,8 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private final AtomicReference<WorldSnapshot> latestSnapshot = new AtomicReference<>();
     private RoadGraph graph;
     private boolean staticDirty = false; // set true when graph/topology changes
+    private final Map<String, float[]> edgeCum = new HashMap<>();
+    private final Color carColor = new Color();
 
     // ---- LOD ----
     private static final float[] LOD_STOPS = {0.02f, 0.10f, 0.32f, 1.20f};
@@ -226,6 +232,9 @@ public class FlowCityScreen extends InputAdapter implements Screen {
 
         this.replayScrubber = new ReplayScrubber(frameRecorder, graph);
 
+        fitView(graph);
+        buildEdgeCum(graph);
+
         Gdx.input.setInputProcessor(this);
     }
 
@@ -278,7 +287,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
 
     @Override
     public void render(float delta) {
-        viewport.apply();
+        viewport.apply(false);
 
         Gdx.gl.glClearColor(currentPalette.bg.r, currentPalette.bg.g,
             currentPalette.bg.b, currentPalette.bg.a);
@@ -290,7 +299,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
 
         // Advance simulation ticks (REFERENCE mode: caller drives ticks).
         // Accumulate render delta time and run one tick per DT interval.
-        if (!replayMode || !replayScrubber.isScrubbing()) {
+        if (!replayMode) {
             tickAccumulator += delta * engine.settings().timeScale();
             int ticksToRun = (int) (tickAccumulator / DT);
             if (ticksToRun > 0) {
@@ -303,6 +312,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             if (staticDirty) {
                 graph = engine.currentGraph();
                 fitView(graph);
+                buildEdgeCum(graph);
                 replayScrubber.setGraph(graph);
                 staticDirty = false;
             }
@@ -330,7 +340,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         ReplayFrame scrubFrame = replayMode ? replayScrubber.getScrubFrame() : null;
         if (scrubFrame != null) {
             renderReplayCars(batch, scrubFrame);
-        } else {
+        } else if (!replayMode) {
             renderCars(batch, snap, graph);
         }
         batch.end();
@@ -398,25 +408,32 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             if (car.state() == CarState.PARKED || car.edgeId() == null) continue;
 
             com.flowcity.contract.Edge edge = findEdge(graph, car.edgeId());
-            float x, y;
-            if (edge != null && edge.polyline().size() >= 2) {
-                var poly = edge.polyline();
-                float t = MathUtils.clamp((float) (car.posM() / edge.lengthM()), 0f, 1f);
-                int idx = Math.min((int) (t * (poly.size() - 1)), poly.size() - 2);
-                var p1 = poly.get(idx);
-                var p2 = poly.get(idx + 1);
-                x = (float) p1.x() + (float) (p2.x() - p1.x()) * t;
-                y = (float) p1.y() + (float) (p2.y() - p1.y()) * t;
-            } else {
-                x = (float) car.prevPosM();
-                y = (float) car.posM();
-            }
+            if (edge == null || edge.polyline().size() < 2) continue;
+
+            float[] cum = edgeCum.get(edge.id());
+            if (cum == null) continue;
+
+            float posM = (float) (car.prevPosM() + (car.posM() - car.prevPosM()) * alpha);
+            float total = cum[cum.length - 1];
+            float s = MathUtils.clamp(posM, 0f, total);
+
+            // Find segment via cumulative lengths
+            int idx = 0;
+            while (idx < cum.length - 1 && cum[idx + 1] < s) idx++;
+            float segLen = cum[idx + 1] - cum[idx];
+            float t = segLen > 0f ? (s - cum[idx]) / segLen : 0f;
+
+            var poly = edge.polyline();
+            var p1 = poly.get(idx);
+            var p2 = poly.get(idx + 1);
+            float x = (float) p1.x() + (float) (p2.x() - p1.x()) * t;
+            float y = (float) p1.y() + (float) (p2.y() - p1.y()) * t;
 
             Color c;
             switch (car.state()) {
                 case STRANDED -> c = Color.MAGENTA;
-                case PARKED -> c = new Color(0.2f, 0.5f, 1.0f, 1f);
-                default -> c = Color.WHITE;
+                case PARKED -> c = carColor.set(0.2f, 0.5f, 1.0f, 1f);
+                default -> c = carColor.set(Color.WHITE);
             }
             batch.setColor(c);
             batch.draw(carTexture, x - 2f, y - 2f, 4f, 4f);
@@ -436,6 +453,11 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private void drawUIOverlays(WorldSnapshot snap) {
         int sw = Gdx.graphics.getWidth();
         int sh = Gdx.graphics.getHeight();
+
+        HdpiUtils.glViewport(0, 0, Gdx.graphics.getBackBufferWidth(), Gdx.graphics.getBackBufferHeight());
+        hudMatrix.setToOrtho2D(0, 0, sw, sh);
+        shapes.setProjectionMatrix(hudMatrix);
+        batch.setProjectionMatrix(hudMatrix);
 
         // HUD top bar
         drawTopBar(sw, sh, snap);
@@ -504,7 +526,6 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             exportJsonBtn.x + exportJsonBtn.width, exportJsonBtn.y, 1f);
         shapes.end();
 
-        batch.setProjectionMatrix(camera.combined); // reset for screen space
         batch.begin();
         font.setColor(Color.WHITE);
         font.draw(batch, "FlowCity  |  " + snap.metrics().measuredCommuteMin() + " min  |  "
@@ -999,19 +1020,45 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     public boolean keyDown(int keycode) {
         if (keycode == Input.Keys.ESCAPE) {
             inspectorVisible = false;
+            if (replayMode) {
+                replayMode = false;
+                engine.submit(new com.flowcity.contract.Command.Resume());
+            }
             return true;
         }
         switch (keycode) {
             // --- Camera movement (discrete steps) ---
-            case Input.Keys.LEFT, Input.Keys.A -> camera.translate(-100f, 0f);
-            case Input.Keys.RIGHT -> camera.translate(100f, 0f);
-            case Input.Keys.UP, Input.Keys.W -> camera.translate(0f, 100f);
-            case Input.Keys.DOWN, Input.Keys.S -> camera.translate(0f, -100f);
+            case Input.Keys.LEFT, Input.Keys.A -> {
+                float step = 100f * cameraZoom;
+                camera.translate(-step, 0f);
+                camera.update();
+            }
+            case Input.Keys.RIGHT -> {
+                float step = 100f * cameraZoom;
+                camera.translate(step, 0f);
+                camera.update();
+            }
+            case Input.Keys.UP, Input.Keys.W -> {
+                float step = 100f * cameraZoom;
+                camera.translate(0f, step);
+                camera.update();
+            }
+            case Input.Keys.DOWN, Input.Keys.S -> {
+                float step = 100f * cameraZoom;
+                camera.translate(0f, -step);
+                camera.update();
+            }
             // --- Camera zoom (discrete steps) ---
-            case Input.Keys.PLUS, Input.Keys.EQUALS ->
-                cameraZoom = MathUtils.clamp(cameraZoom * 1.2f, MIN_ZOOM, MAX_ZOOM);
-            case Input.Keys.MINUS ->
+            case Input.Keys.PLUS, Input.Keys.EQUALS -> {
                 cameraZoom = MathUtils.clamp(cameraZoom / 1.2f, MIN_ZOOM, MAX_ZOOM);
+                camera.zoom = cameraZoom;
+                camera.update();
+            }
+            case Input.Keys.MINUS -> {
+                cameraZoom = MathUtils.clamp(cameraZoom * 1.2f, MIN_ZOOM, MAX_ZOOM);
+                camera.zoom = cameraZoom;
+                camera.update();
+            }
             case Input.Keys.F -> fitView(graph);
             // --- Existing tool / sim controls ---
             case Input.Keys.V -> activeTool = EditorTool.SELECT;
@@ -1075,7 +1122,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         }
 
         // Check scrubber bar
-        if (screenY < 40 && screenX > 100 && screenX < Gdx.graphics.getWidth() - 100) {
+        if (screenY > sh - 40 && screenX > 100 && screenX < Gdx.graphics.getWidth() - 100) {
             float scrubX = screenX - 100f;
             float scrubW = Gdx.graphics.getWidth() - 200f;
             replayScrubber.onDrag(scrubX, scrubW);
@@ -1130,8 +1177,9 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     }
 
     private Vector2 screenToWorld(int screenX, int screenY) {
-        Vector3 v = camera.unproject(new Vector3(screenX, Gdx.graphics.getHeight() - screenY, 0));
-        return new Vector2(v.x, v.y);
+        Vector2 v = new Vector2(screenX, screenY);
+        viewport.unproject(v);
+        return v;
     }
 
     private String nearestNode(Vector2 world) {
@@ -1175,6 +1223,24 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         return null;
     }
 
+    /** Build cumulative per-edge polyline lengths for arc-length interpolation. */
+    private void buildEdgeCum(RoadGraph g) {
+        edgeCum.clear();
+        for (var e : g.edges()) {
+            var poly = e.polyline();
+            float[] cum = new float[poly.size()];
+            float running = 0f;
+            cum[0] = 0f;
+            for (int i = 1; i < poly.size(); i++) {
+                var p1 = poly.get(i - 1);
+                var p2 = poly.get(i);
+                running += (float) Math.hypot(p2.x() - p1.x(), p2.y() - p1.y());
+                cum[i] = running;
+            }
+            edgeCum.put(e.id(), cum);
+        }
+    }
+
     // ===================== Lifecycle =====================
 
     @Override
@@ -1198,22 +1264,26 @@ public class FlowCityScreen extends InputAdapter implements Screen {
 
     @Override
     public void resize(int width, int height) {
-        viewport.update(width, height, true);
+        viewport.update(width, height, false);
+        if (graph != null) fitView(graph);
     }
 
     /** Frames the camera to show the full graph bounds with a small margin. */
     private void fitView(RoadGraph g) {
+        if (g == null) return;
         var b = g.worldBounds();
         float cx = (float) ((b.minX() + b.maxX()) / 2.0);
         float cy = (float) ((b.minY() + b.maxY()) / 2.0);
-        float gw = (float) (b.maxX() - b.minX());
-        float gh = (float) (b.maxY() - b.minY());
-        float screenW = viewport.getWorldWidth();
-        float screenH = viewport.getWorldHeight();
-        float zoom = Math.min(screenW / gw, screenH / gh) * 0.85f; // 15% margin
-        camera.position.set(cx, cy, 0);
-        cameraZoom = MathUtils.clamp(zoom, MIN_ZOOM, MAX_ZOOM);
+        float gw = Math.max(1f, (float) (b.maxX() - b.minX()));
+        float gh = Math.max(1f, (float) (b.maxY() - b.minY()));
+        cameraZoom = MathUtils.clamp(fitZoom(gw, gh, viewport.getWorldWidth(), viewport.getWorldHeight()), MIN_ZOOM, MAX_ZOOM);
         camera.zoom = cameraZoom;
+        camera.position.set(cx, cy, 0);
+        camera.update();
+    }
+
+    static float fitZoom(float gw, float gh, float vw, float vh) {
+        return Math.max(gw / vw, gh / vh) * 1.15f;
     }
 
     @Override
