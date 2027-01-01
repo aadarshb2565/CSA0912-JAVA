@@ -1,0 +1,2 @@
+rootProject.name = 'flowcity'
+include 'sim-engine', 'core-stm', 'ui-editor'
