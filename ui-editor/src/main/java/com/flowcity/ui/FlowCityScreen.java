@@ -1,6 +1,6 @@
 package com.flowcity.ui;
 
-// verbatim-marker: googlemaps-day-v1
+// verbatim-marker: googlemaps-day-v2
 
 import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.Input;
@@ -14,6 +14,7 @@ import com.badlogic.gdx.graphics.PixmapIO;
 import com.badlogic.gdx.graphics.Texture;
 import com.badlogic.gdx.graphics.Texture.TextureFilter;
 import com.badlogic.gdx.graphics.g2d.BitmapFont;
+import com.badlogic.gdx.graphics.g2d.GlyphLayout;
 import com.badlogic.gdx.graphics.g2d.SpriteBatch;
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
 import com.badlogic.gdx.math.MathUtils;
@@ -48,15 +49,15 @@ import java.util.function.Supplier;
 
 /**
  * FlowCity screen — day-map cartography.
- * Roads are drawn at pixel-constant widths (Google-Maps style): casing pass then fill
- * pass, round joins, no lane markings, no animated road surface. Traffic is a colour
- * layer on the fill (green/orange/red), blended by the Congestion heat slider.
- * Cars are dots on the carriageway. Maps pre-warm 30 sim-seconds on load so traffic is
- * immediately visible. HUD stays in its own fixed logical viewport.
+ * Roads: pixel-constant casing + fill passes, round joins, static surface (no animated
+ * markings). Traffic is a colour layer on the fill. Cars are dots on the carriageway.
+ * Landuse decor (water/parks/blocks) sits beneath roads; unknown maps get procedural
+ * city blocks so OSM imports also read as maps. Street names appear on zoom-in, with a
+ * scale bar, traffic legend and on-map zoom buttons. Maps pre-warm 30 sim-seconds.
  */
 public class FlowCityScreen extends InputAdapter implements Screen {
 
-    // ---------------- map themes (cartography only) ----------------
+    // ---------------- map themes ----------------
     private static final class Theme {
         final Color land, block, water, park, caseL, fillL, caseM, fillM, caseH, fillH,
             label, halo, grid, car, carHalo;
@@ -83,7 +84,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private int themeIdx = 0;
     private Theme th() { return THEMES[themeIdx]; }
 
-    // ---------------- HUD (fixed dark chrome) ----------------
+    // ---------------- HUD chrome ----------------
     private static final Color HPANEL = c(0x10151cf2);
     private static final Color HBUTTON = c(0x3a4a5cff);
     private static final Color HTEXT = c(0xe9e3d7ff);
@@ -93,6 +94,14 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private static final Color HPARK = c(0x3b82f6ff);
     private static final Color HFREE = c(0x34c759ff);
     private static final Color HJAM = c(0xe53935ff);
+
+    // traffic ramp — static instances, zero per-frame allocation
+    private static final Color TR_FREE = c(0x43a047ff);
+    private static final Color TR_SLOW = c(0xff974dff);
+    private static final Color TR_HEAVY = c(0xe53935ff);
+    private static final Color TR_JAM = c(0x8e1b1bff);
+    private static final Color[] TR_RAMP = { TR_FREE, TR_SLOW, TR_HEAVY, TR_JAM };
+    private static final String[] TR_NAMES = { "Free", "Slow", "Heavy", "Jam" };
 
     private static Color c(int rgba) { return new Color(rgba); }
 
@@ -108,6 +117,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private String mapSource = "braess";
     private final Map<String, EdgeData> edges = new HashMap<>();
     private final List<Road> roads = new ArrayList<>();
+    private final Map<String, Road> roadByEdge = new HashMap<>();
     private final Map<String, Node> nodes = new HashMap<>();
     private MapDecor.Decor decor = MapDecor.Decor.EMPTY;
     private final List<Shock> shocks = new ArrayList<>();
@@ -143,7 +153,6 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         }
     }
 
-    /** One drawable street (reverse directions merged, Google-style single line). */
     private static final class Road {
         final EdgeData a, b; final float px;
         Road(EdgeData a, EdgeData b) {
@@ -219,16 +228,20 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private final ShapeRenderer shapes = new ShapeRenderer();
     private final SpriteBatch batch = new SpriteBatch();
     private final BitmapFont font = new BitmapFont();
+    private final GlyphLayout glyph = new GlyphLayout();
     private Texture carTex;
     private final Color tmp = new Color();
     private final Color tmp2 = new Color();
     private final Vector2 tmpV = new Vector2();
-    private final Vector2 tmpV2 = new Vector2();
     private final ObjectMapper json = new ObjectMapper();
+    private final Set<String> labelSeen = new HashSet<>();
+    private final float[][] labelSlots = new float[96][2];
+    private int labelCount = 0;
 
     // ---------------- HUD widgets ----------------
     private final Rectangle btnPause = new Rectangle(), btnFit = new Rectangle(),
-        btnPng = new Rectangle(), btnJson = new Rectangle();
+        btnPng = new Rectangle(), btnJson = new Rectangle(),
+        btnZoomIn = new Rectangle(), btnZoomOut = new Rectangle();
     private final Rectangle[] mapRows = new Rectangle[5];
     private final Rectangle[] cityRows = new Rectangle[4];
     private final Rectangle[] togRows = new Rectangle[4];
@@ -262,7 +275,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         engine = new SimulationEngineImpl(graph, RunMode.REFERENCE, SignalMode.FIXED_TIME, 42L);
         engine.start();
         rebuildIndexes(graph);
-        decor = MapDecor.forMap(graph.mapId());
+        decor = MapDecor.forMap(graph);
         hudCam.position.set(960, 540, 0); hudCam.update();
         fitView(graph);
         engine.runTicks(PREWARM_TICKS);
@@ -293,6 +306,8 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         btnPng.set(btnJson.x - bw - 8, y, bw, bh);
         btnFit.set(btnPng.x - bw - 8, y, bw, bh);
         btnPause.set(btnFit.x - bw - 8, y, bw, bh);
+        btnZoomIn.set(1920 - 58, 560, 42, 42);
+        btnZoomOut.set(1920 - 58, 512, 42, 42);
         float ry = 1080 - TOP_H - 30;
         for (int i = 0; i < 5; i++) { mapRows[i] = new Rectangle(10, ry - 26, RAIL_W - 20, 24); ry -= 26; }
         ry -= 22;
@@ -328,7 +343,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         graph = cg;
         rebuildIndexes(graph);
         if (mapChanged) {
-            decor = MapDecor.forMap(graph.mapId());
+            decor = MapDecor.forMap(graph);
             fitView(graph);
             shocks.clear(); drawNodeA = null; inspectId = null; inspectKind = 0;
             engine.runTicks(PREWARM_TICKS);
@@ -337,7 +352,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     }
 
     private void rebuildIndexes(RoadGraph g) {
-        edges.clear(); nodes.clear(); roads.clear();
+        edges.clear(); nodes.clear(); roads.clear(); roadByEdge.clear();
         for (Edge e : g.edges()) edges.put(e.id(), new EdgeData(e));
         for (Node n : g.nodes()) nodes.put(n.id(), n);
         Set<String> seen = new HashSet<>();
@@ -348,7 +363,10 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             EdgeData b = null;
             for (Edge o : g.edges())
                 if (o.from().equals(e.to()) && o.to().equals(e.from())) { b = edges.get(o.id()); break; }
-            roads.add(new Road(a, b));
+            Road r = new Road(a, b);
+            roads.add(r);
+            roadByEdge.put(a.edge.id(), r);
+            if (b != null) roadByEdge.put(b.edge.id(), r);
         }
     }
 
@@ -439,7 +457,6 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             shapes.setColor(tmp);
             strokePoly(r.a, (r.px * roadW * zs) / ppm);
         }
-        // signal heads
         if (heads && ppm > 0.22f) {
             for (SignalSnap ss : snap.signals()) {
                 EdgeData d = edges.get(ss.approachEdgeId()); if (d == null) continue;
@@ -463,8 +480,8 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             float pos = MathUtils.clamp((float) (car.prevPosM() + (car.posM() - car.prevPosM()) * alpha), 0f, d.len);
             float[] p = pointAt(d, pos);
             float ang = angleAt(d, pos);
-            Road rr = roadOf(d);
-            float half = (rr.px * roadW * zs * 0.5f - 1f) / ppm;
+            Road rr = roadByEdge.get(car.edgeId());
+            float half = rr != null ? (rr.px * roadW * zs * 0.5f - 1f) / ppm : 4f / ppm;
             float off = MathUtils.clamp((car.lane() - (d.edge.lanes() - 1) / 2f) * 3.3f, -half, half);
             float x = p[0] - (float) Math.sin(ang) * off;
             float y = p[1] + (float) Math.cos(ang) * off;
@@ -478,7 +495,32 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         }
         shapes.end();
 
-        // ---- line overlays: grid, shocks, flash rings, draw preview ----
+        // ---- street name labels (world space, constant pixel size, zoom-gated) ----
+        if (labels && ppm > 0.45f) {
+            batch.setProjectionMatrix(camera.combined);
+            batch.begin();
+            float fs = 11f / (15f * ppm);
+            float halo = 1f / ppm;
+            font.getData().setScale(fs);
+            labelSeen.clear();
+            for (Road r : roads) {
+                String name = r.a.edge.name();
+                if (name == null || name.isEmpty() || !labelSeen.add(name)) continue;
+                if (r.a.len * ppm < 130f) continue;
+                float[] p = pointAt(r.a, r.a.len * 0.5f);
+                glyph.setText(font, name);
+                float lx = p[0] - glyph.width / 2f, ly = p[1] + glyph.height / 2f + 2f / ppm;
+                font.setColor(t.halo);
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++)
+                    if (dx != 0 || dy != 0) font.draw(batch, name, lx + dx * halo, ly + dy * halo);
+                font.setColor(t.label);
+                font.draw(batch, name, lx, ly);
+            }
+            font.getData().setScale(1.25f);
+            batch.end();
+        }
+
+        // ---- line overlays ----
         shapes.begin(ShapeRenderer.ShapeType.Line);
         if (grid) {
             tmp.set(t.grid); shapes.setColor(tmp);
@@ -522,15 +564,10 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     }
 
     private static Color trafficColor(float ratio, boolean jam) {
-        if (jam || ratio < 0.15f) return new Color(0x8e1b1bff);
-        if (ratio < 0.4f) return new Color(0xe53935ff);
-        if (ratio < 0.7f) return new Color(0xff974dff);
-        return new Color(0x43a047ff);
-    }
-
-    private Road roadOf(EdgeData d) {
-        for (Road r : roads) if (r.a == d || r.b == d) return r;
-        return new Road(d, null);
+        if (jam || ratio < 0.15f) return TR_JAM;
+        if (ratio < 0.4f) return TR_HEAVY;
+        if (ratio < 0.7f) return TR_SLOW;
+        return TR_FREE;
     }
 
     private void strokePoly(EdgeData d, float width) {
@@ -565,13 +602,22 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         Metrics m = snap.metrics();
         Theme t = th();
 
+        // scale bar: both viewports are 1920 logical wide, so 1 logical px = zoom metres
+        float target = 120f * zoom;
+        float pow = (float) Math.pow(10, Math.floor(Math.log10(Math.max(1e-6f, target))));
+        float nice = pow;
+        if (target / pow >= 5) nice = 5 * pow; else if (target / pow >= 2) nice = 2 * pow;
+        float barPx = nice / zoom;
+        float sbX = RAIL_W + 16, sbY = BOT_H + 16;
+
         shapes.begin(ShapeRenderer.ShapeType.Filled);
         shapes.setColor(HPANEL);
         shapes.rect(0, 1080 - TOP_H, 1920, TOP_H);
         shapes.rect(0, 0, RAIL_W, 1080 - TOP_H);
         shapes.rect(0, 0, 1920, BOT_H);
         shapes.setColor(HBUTTON);
-        for (Rectangle r : new Rectangle[] { btnPause, btnFit, btnPng, btnJson }) shapes.rect(r.x, r.y, r.width, r.height);
+        for (Rectangle r : new Rectangle[] { btnPause, btnFit, btnPng, btnJson, btnZoomIn, btnZoomOut })
+            shapes.rect(r.x, r.y, r.width, r.height);
         for (int i = 0; i < 5; i++) {
             shapes.setColor(MAP_IDS[i].equals(mapSource) ? HACC : HBUTTON);
             shapes.rect(mapRows[i].x, mapRows[i].y, mapRows[i].width, mapRows[i].height);
@@ -588,18 +634,30 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         for (Rectangle r : new Rectangle[] { cycTheme, actWarm, actStep, actReset }) { shapes.setColor(HBUTTON); shapes.rect(r.x, r.y, r.width, r.height); }
         for (Slider s : sliders) drawSliderTrack(s);
         drawSliderTrack(heatSlider);
+        // scale bar on map
+        shapes.setColor(t.label);
+        shapes.rect(sbX, sbY, barPx, 3);
+        shapes.rect(sbX, sbY, 2, 9);
+        shapes.rect(sbX + barPx - 2, sbY, 2, 9);
+        // traffic legend on map
+        if (trafficOn) {
+            for (int i = 0; i < 4; i++) {
+                shapes.setColor(TR_RAMP[i]);
+                shapes.circle(1920 - 460 + i * 112, BOT_H + 20, 5.5f, 12);
+            }
+        }
         if (inspectKind != 0) { shapes.setColor(HPANEL); shapes.rect(RAIL_W + 10, BOT_H + 10, 640, 150); }
         shapes.end();
 
         batch.begin();
-        // world labels with halo, fixed pixel size
+        // place labels with halo at fixed pixel size
         if (labels && ppm > 0.06f) {
             font.getData().setScale(1.0f);
-            List<float[]> placed = new ArrayList<>();
+            labelCount = 0;
             for (Node n : nodes.values()) {
                 String name = n.name();
                 if (name == null || name.isEmpty()) continue;
-                boolean major = n.signalised() || name.startsWith("Jct") == false;
+                boolean major = n.signalised() || !name.startsWith("Jct");
                 if (ppm < 0.35 && !major) continue;
                 if (ppm < 0.15 && name.startsWith("Jct")) continue;
                 tmpV.set((float) n.x(), (float) n.y());
@@ -607,10 +665,12 @@ public class FlowCityScreen extends InputAdapter implements Screen {
                 hudVp.unproject(tmpV);
                 float lx = tmpV.x + 8, ly = tmpV.y + 14;
                 if (lx < RAIL_W || lx > 1900 || ly < BOT_H || ly > 1080 - TOP_H) continue;
+                if (inspectKind != 0 && lx < RAIL_W + 660 && ly < BOT_H + 170) continue;
                 boolean clash = false;
-                for (float[] p : placed) if (Math.abs(p[0] - lx) < 90 && Math.abs(p[1] - ly) < 18) { clash = true; break; }
+                for (int i = 0; i < labelCount; i++)
+                    if (Math.abs(labelSlots[i][0] - lx) < 90 && Math.abs(labelSlots[i][1] - ly) < 18) { clash = true; break; }
                 if (clash) continue;
-                placed.add(new float[] { lx, ly });
+                if (labelCount < labelSlots.length) { labelSlots[labelCount][0] = lx; labelSlots[labelCount][1] = ly; labelCount++; }
                 font.setColor(t.halo);
                 for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++)
                     if (dx != 0 || dy != 0) font.draw(batch, name, lx + dx, ly + dy);
@@ -619,6 +679,14 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             }
             font.getData().setScale(1.25f);
         }
+        // scale bar + legend text (on map, theme label colour)
+        font.setColor(t.label);
+        font.getData().setScale(1.0f);
+        font.draw(batch, nice >= 1000 ? String.format("%.0f km", nice / 1000) : String.format("%.0f m", nice), sbX, sbY + 26);
+        if (trafficOn)
+            for (int i = 0; i < 4; i++) font.draw(batch, TR_NAMES[i], 1920 - 448 + i * 112, BOT_H + 26);
+        font.getData().setScale(1.25f);
+
         font.setColor(HTEXT);
         font.draw(batch, String.format("FlowCity  |  %s  |  tick %d  |  cars %d  |  commute %s min  |  thru %.0f/h  |  aborts %d%s",
             graph.name(), snap.tick(), m.activeCars(),
@@ -628,6 +696,8 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         font.draw(batch, "Fit", btnFit.x + 12, btnFit.y + 22);
         font.draw(batch, "PNG", btnPng.x + 12, btnPng.y + 22);
         font.draw(batch, "JSON", btnJson.x + 12, btnJson.y + 22);
+        font.draw(batch, "+", btnZoomIn.x + 15, btnZoomIn.y + 30);
+        font.draw(batch, "-", btnZoomOut.x + 17, btnZoomOut.y + 30);
         font.setColor(HDIM);
         font.draw(batch, "MAPS", 12, mapRows[0].y + mapRows[0].height + 20);
         for (int i = 0; i < 5; i++) {
@@ -744,6 +814,8 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         if (btnFit.contains(hx, hy)) { fitView(graph); return true; }
         if (btnPng.contains(hx, hy)) { exportPngRequested = true; return true; }
         if (btnJson.contains(hx, hy)) { exportJson(); return true; }
+        if (btnZoomIn.contains(hx, hy)) { zoom = MathUtils.clamp(zoom / 1.35f, MIN_ZOOM, MAX_ZOOM); camera.zoom = zoom; camera.update(); return true; }
+        if (btnZoomOut.contains(hx, hy)) { zoom = MathUtils.clamp(zoom * 1.35f, MIN_ZOOM, MAX_ZOOM); camera.zoom = zoom; camera.update(); return true; }
         for (int i = 0; i < 5; i++) if (mapRows[i].contains(hx, hy)) { loadSource(MAP_IDS[i]); return true; }
         for (int i = 0; i < 4; i++) if (cityRows[i].contains(hx, hy)) { fetchCity(i); return true; }
         for (int i = 0; i < 4; i++) if (togRows[i].contains(hx, hy)) {
