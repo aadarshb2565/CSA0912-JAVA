@@ -1,5 +1,7 @@
 package com.flowcity.ui;
 
+// verbatim-marker: googlemaps-day-v1
+
 import com.badlogic.gdx.Gdx;
 import com.badlogic.gdx.Input;
 import com.badlogic.gdx.InputAdapter;
@@ -10,6 +12,7 @@ import com.badlogic.gdx.graphics.OrthographicCamera;
 import com.badlogic.gdx.graphics.Pixmap;
 import com.badlogic.gdx.graphics.PixmapIO;
 import com.badlogic.gdx.graphics.Texture;
+import com.badlogic.gdx.graphics.Texture.TextureFilter;
 import com.badlogic.gdx.graphics.g2d.BitmapFont;
 import com.badlogic.gdx.graphics.g2d.SpriteBatch;
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
@@ -36,62 +39,84 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * FlowCity screen.
- * Invariants: roads always drawn from engine.currentGraph(); graph ref refreshed by
- * identity (race-free); HUD in its own 1920x1080 viewport; mouse drag pans by screen
- * delta only; wheel changes zoom scalar only.
+ * FlowCity screen — day-map cartography.
+ * Roads are drawn at pixel-constant widths (Google-Maps style): casing pass then fill
+ * pass, round joins, no lane markings, no animated road surface. Traffic is a colour
+ * layer on the fill (green/orange/red), blended by the Congestion heat slider.
+ * Cars are dots on the carriageway. Maps pre-warm 30 sim-seconds on load so traffic is
+ * immediately visible. HUD stays in its own fixed logical viewport.
  */
 public class FlowCityScreen extends InputAdapter implements Screen {
 
-    // ---------- palettes ----------
-    private static final Color[][] PALETTES = {
-        { c(0x070a10ff), c(0x3a4a5cff), c(0x1b2430ff), c(0xc8d4e0ff), c(0xa3e635ff), c(0xf59e0bff), c(0xff3b5cff), c(0x22d3eeff), c(0xd946efff), c(0x3b82f6ff), c(0x0f1620f2), c(0xe9e3d7ff), c(0x8ea4baff) },
-        { c(0x040a12ff), c(0x2a5f80ff), c(0x0d2436ff), c(0xa9d8f2ff), c(0x7dffb2ff), c(0xffc247ff), c(0xff5f7aff), c(0x38e1ffff), c(0xc084fcff), c(0x60a5faff), c(0x0a1a2af2), c(0xdff2ffff), c(0x84b6d6ff) },
-        { c(0x0d0710ff), c(0x54356aff), c(0x241631ff), c(0xe5cdf0ff), c(0xc6f542ff), c(0xffb020ff), c(0xff2d55ff), c(0x6ee7ffff), c(0xff4fd8ff), c(0x7c9cffff), c(0x1b1022f2), c(0xf6e9f2ff), c(0xc39ec4ff) }
+    // ---------------- map themes (cartography only) ----------------
+    private static final class Theme {
+        final Color land, block, water, park, caseL, fillL, caseM, fillM, caseH, fillH,
+            label, halo, grid, car, carHalo;
+        Theme(int land, int block, int water, int park, int caseL, int fillL, int caseM,
+              int fillM, int caseH, int fillH, int label, int halo, int grid, int car, int carHalo) {
+            this.land = c(land); this.block = c(block); this.water = c(water); this.park = c(park);
+            this.caseL = c(caseL); this.fillL = c(fillL); this.caseM = c(caseM); this.fillM = c(fillM);
+            this.caseH = c(caseH); this.fillH = c(fillH); this.label = c(label); this.halo = c(halo);
+            this.grid = c(grid); this.car = c(car); this.carHalo = c(carHalo);
+        }
+    }
+    private static final Theme[] THEMES = {
+        new Theme(0xf2efe9ff, 0xe7e4dcff, 0xaadaffff, 0xc9e7b9ff,
+                  0xd6d3ccff, 0xffffffff, 0xe3cf8eff, 0xffe9a8ff, 0xe8a93cff, 0xffcf5aff,
+                  0x4a4a4aff, 0xffffffff, 0xd8d4ccff, 0x22262bff, 0xffffffff),
+        new Theme(0xf7f1e3ff, 0xefe6d0ff, 0xa8d4e6ff, 0xd3e6b8ff,
+                  0xded2b8ff, 0xfffdf6ff, 0xe6c98fff, 0xffe6a3ff, 0xdfa63aff, 0xf7c453ff,
+                  0x5a5142ff, 0xfffdf6ff, 0xe2d8c2ff, 0x2a2620ff, 0xfffdf6ff),
+        new Theme(0x1d2126ff, 0x262b31ff, 0x14304aff, 0x1f3a2aff,
+                  0x3a3f45ff, 0x2c3137ff, 0x565b60ff, 0x3a4046ff, 0x6b6f73ff, 0x4a5056ff,
+                  0xbdc1c6ff, 0x1d2126ff, 0x2e343aff, 0xe8eaedff, 0x1d2126ff)
     };
-    private static final String[] PALETTE_NAMES = { "Night Aerial", "Blueprint", "Thermal" };
-    private int palIdx = 0;
-    private Color bg() { return PALETTES[palIdx][0]; }
-    private Color curb() { return PALETTES[palIdx][1]; }
-    private Color asphalt() { return PALETTES[palIdx][2]; }
-    private Color dash() { return PALETTES[palIdx][3]; }
-    private Color free() { return PALETTES[palIdx][4]; }
-    private Color busy() { return PALETTES[palIdx][5]; }
-    private Color jam() { return PALETTES[palIdx][6]; }
-    private Color accent() { return PALETTES[palIdx][7]; }
-    private Color shock() { return PALETTES[palIdx][8]; }
-    private Color parkedC() { return PALETTES[palIdx][9]; }
-    private Color panel() { return PALETTES[palIdx][10]; }
-    private Color text() { return PALETTES[palIdx][11]; }
-    private Color dim() { return PALETTES[palIdx][12]; }
+    private static final String[] THEME_NAMES = { "Day", "Sand", "Night" };
+    private int themeIdx = 0;
+    private Theme th() { return THEMES[themeIdx]; }
+
+    // ---------------- HUD (fixed dark chrome) ----------------
+    private static final Color HPANEL = c(0x10151cf2);
+    private static final Color HBUTTON = c(0x3a4a5cff);
+    private static final Color HTEXT = c(0xe9e3d7ff);
+    private static final Color HDIM = c(0x8ea4baff);
+    private static final Color HACC = c(0x22d3eeff);
+    private static final Color HSHOCK = c(0xd946efff);
+    private static final Color HPARK = c(0x3b82f6ff);
+    private static final Color HFREE = c(0x34c759ff);
+    private static final Color HJAM = c(0xe53935ff);
+
     private static Color c(int rgba) { return new Color(rgba); }
 
-    private static final float LANE_W = 3.3f;
     private static final float[] LOD_STOPS = { 0.02f, 0.10f, 0.32f, 1.20f };
     private static final double DT = 1.0 / 30.0;
     private static final float MIN_ZOOM = 0.02f, MAX_ZOOM = 50f;
     private static final float RAIL_W = 300f, TOP_H = 46f, BOT_H = 28f;
+    private static final int PREWARM_TICKS = 900;
 
-    // ---------- engine / world ----------
+    // ---------------- engine / world ----------------
     private final SimulationEngineImpl engine;
     private RoadGraph graph;
     private String mapSource = "braess";
     private final Map<String, EdgeData> edges = new HashMap<>();
+    private final List<Road> roads = new ArrayList<>();
     private final Map<String, Node> nodes = new HashMap<>();
-    private final Map<String, Float> nodeRadius = new HashMap<>();
+    private MapDecor.Decor decor = MapDecor.Decor.EMPTY;
     private final List<Shock> shocks = new ArrayList<>();
     private long lastJournalTick = 0;
     private String ticker = "";
     private double tickAccumulator = 0;
     private String drawNodeA = null;
     private String inspectId = null;
-    private int inspectKind = 0; // 0 none, 1 edge, 2 car, 3 node
+    private int inspectKind = 0;
     private String toast = "";
     private long toastUntilMs = 0;
     private boolean exportPngRequested = false;
@@ -101,24 +126,31 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private final Vector2 lastPan = new Vector2();
     private boolean panning = false;
 
-    // visual controls
-    private float roadW = 1.0f, carScale = 1.0f, heat = 0.6f;
-    private boolean marks = true, labels = true, grid = false, heads = true;
-    private int lodMode = 0; // 0 auto, 1..4 forced
+    private float roadW = 1.0f, carScale = 1.0f, heat = 0.85f;
+    private boolean trafficOn = true, labels = true, grid = false, heads = true;
 
     private static final class EdgeData {
-        final Edge edge; final boolean dual; final float bodyW;
-        final float[] xs, ys, cum; final float len;
-        EdgeData(Edge e, boolean dual, float rw) {
-            edge = e; this.dual = dual;
-            bodyW = e.lanes() * LANE_W * rw;
-            float off = dual ? bodyW / 2f + 1.2f : 0f;
-            float[][] p = offsetPoly(e.polyline(), off);
-            xs = p[0]; ys = p[1];
-            cum = new float[xs.length];
-            for (int i = 1; i < xs.length; i++)
+        final Edge edge; final float[] xs, ys, cum; final float len; final int cls;
+        EdgeData(Edge e) {
+            edge = e;
+            List<Point> p = e.polyline();
+            xs = new float[p.size()]; ys = new float[p.size()]; cum = new float[p.size()];
+            for (int i = 0; i < p.size(); i++) { xs[i] = (float) p.get(i).x(); ys[i] = (float) p.get(i).y(); }
+            for (int i = 1; i < p.size(); i++)
                 cum[i] = cum[i - 1] + (float) Math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
             len = Math.max(1f, cum[cum.length - 1]);
+            cls = (e.lanes() >= 3 || e.kph() >= 65) ? 2 : (e.kph() >= 45 ? 1 : 0);
+        }
+    }
+
+    /** One drawable street (reverse directions merged, Google-style single line). */
+    private static final class Road {
+        final EdgeData a, b; final float px;
+        Road(EdgeData a, EdgeData b) {
+            this.a = a; this.b = b;
+            int lanes = a.edge.lanes() + (b != null ? b.edge.lanes() : 0);
+            int cls = Math.max(a.cls, b != null ? b.cls : 0);
+            px = cls == 2 ? 8f : cls == 1 ? 6f : (lanes >= 3 ? 5.5f : 4.2f);
         }
     }
 
@@ -130,7 +162,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         }
     }
 
-    // ---------- geometry helpers (tested) ----------
+    // ---------------- geometry helpers (tested) ----------------
     static float[][] offsetPoly(List<Point> pts, float off) {
         int n = pts.size();
         float[] xs = new float[n], ys = new float[n];
@@ -178,7 +210,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         w[3] = 1; return w;
     }
 
-    // ---------- cameras / gfx ----------
+    // ---------------- cameras / gfx ----------------
     private final OrthographicCamera camera = new OrthographicCamera();
     private final OrthographicCamera hudCam = new OrthographicCamera();
     private final FitViewport worldVp = new FitViewport(1920, 1080, camera);
@@ -189,18 +221,21 @@ public class FlowCityScreen extends InputAdapter implements Screen {
     private final BitmapFont font = new BitmapFont();
     private Texture carTex;
     private final Color tmp = new Color();
+    private final Color tmp2 = new Color();
     private final Vector2 tmpV = new Vector2();
+    private final Vector2 tmpV2 = new Vector2();
     private final ObjectMapper json = new ObjectMapper();
 
-    // ---------- HUD widgets (fixed layout, logical px) ----------
+    // ---------------- HUD widgets ----------------
     private final Rectangle btnPause = new Rectangle(), btnFit = new Rectangle(),
         btnPng = new Rectangle(), btnJson = new Rectangle();
     private final Rectangle[] mapRows = new Rectangle[5];
     private final Rectangle[] cityRows = new Rectangle[4];
     private final Rectangle[] togRows = new Rectangle[4];
-    private final Rectangle cycPal = new Rectangle(), cycLod = new Rectangle(),
+    private final Rectangle cycTheme = new Rectangle(), actWarm = new Rectangle(),
         actStep = new Rectangle(), actReset = new Rectangle();
     private final Slider[] sliders = new Slider[6];
+    private Slider heatSlider;
     private Slider activeSlider = null;
 
     private static final class Slider {
@@ -227,12 +262,15 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         engine = new SimulationEngineImpl(graph, RunMode.REFERENCE, SignalMode.FIXED_TIME, 42L);
         engine.start();
         rebuildIndexes(graph);
+        decor = MapDecor.forMap(graph.mapId());
         hudCam.position.set(960, 540, 0); hudCam.update();
         fitView(graph);
+        engine.runTicks(PREWARM_TICKS);
 
         Pixmap pm = new Pixmap(1, 1, Pixmap.Format.RGBA8888);
         pm.setColor(Color.WHITE); pm.fill();
         carTex = new Texture(pm); pm.dispose();
+        font.getRegion().getTexture().setFilter(TextureFilter.Linear, TextureFilter.Linear);
 
         SimpleModule m = new SimpleModule();
         m.addSerializer(LatencySpec.class, new JsonSerializer<LatencySpec>() {
@@ -245,7 +283,6 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             }
         });
         json.registerModule(m); json.enable(SerializationFeature.INDENT_OUTPUT);
-
         layoutHud();
         Gdx.input.setInputProcessor(this);
     }
@@ -269,51 +306,50 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             v -> engine.submit(new Command.SetTimeScale(Math.round(v * 4f) / 4f)));
         sliders[3] = new Slider("Zoom", -1.7f, 1.7f, "%.2f", () -> (float) Math.log10(zoom),
             v -> { zoom = MathUtils.clamp((float) Math.pow(10, v), MIN_ZOOM, MAX_ZOOM); camera.zoom = zoom; camera.update(); });
-        sliders[4] = new Slider("Road width", 0.6f, 2.2f, "%.2fx", () -> roadW,
-            v -> { roadW = v; rebuildIndexes(graph); });
+        sliders[4] = new Slider("Road width", 0.6f, 2.2f, "%.2fx", () -> roadW, v -> roadW = v);
         sliders[5] = new Slider("Car size", 0.6f, 2.6f, "%.2fx", () -> carScale, v -> carScale = v);
         for (Slider s : sliders) { s.track.set(12, ry - 34, RAIL_W - 24, 22); ry -= 46; }
         ry -= 8;
-        String[] togNames = { "Lane markings", "Place labels", "Grid", "Signal heads" };
         for (int i = 0; i < 4; i++) { togRows[i] = new Rectangle(10, ry - 24, RAIL_W - 20, 22); ry -= 24; }
         ry -= 12;
-        cycPal.set(10, ry - 26, (RAIL_W - 26) / 2, 24);
-        cycLod.set(cycPal.x + cycPal.width + 6, ry - 26, cycPal.width, 24); ry -= 32;
+        cycTheme.set(10, ry - 26, (RAIL_W - 26) / 2, 24);
+        actWarm.set(cycTheme.x + cycTheme.width + 6, ry - 26, cycTheme.width, 24); ry -= 32;
         actStep.set(10, ry - 28, (RAIL_W - 26) / 2, 26);
         actReset.set(actStep.x + actStep.width + 6, ry - 28, actStep.width, 26);
-        float heatY = 8;
-        // heat slider lives at rail bottom
-        Slider hs = new Slider("Congestion heat", 0, 1, "%.2f", () -> heat, v -> heat = v);
-        hs.track.set(12, heatY + 14, RAIL_W - 24, 22);
-        sliders[5] = sliders[5]; // keep car size
-        heatSlider = hs;
+        heatSlider = new Slider("Congestion heat", 0, 1, "%.2f", () -> heat, v -> heat = v);
+        heatSlider.track.set(12, 22, RAIL_W - 24, 22);
     }
-    private Slider heatSlider;
 
-    // ---------- graph sync ----------
+    // ---------------- graph sync ----------------
     private void syncGraph() {
         RoadGraph cg = engine.currentGraph();
         if (cg == null || cg == graph) return;
         boolean mapChanged = !cg.mapId().equals(graph.mapId());
         graph = cg;
         rebuildIndexes(graph);
-        if (mapChanged) { fitView(graph); shocks.clear(); drawNodeA = null; inspectId = null; inspectKind = 0; }
+        if (mapChanged) {
+            decor = MapDecor.forMap(graph.mapId());
+            fitView(graph);
+            shocks.clear(); drawNodeA = null; inspectId = null; inspectKind = 0;
+            engine.runTicks(PREWARM_TICKS);
+        }
         if (graph.odPairs().isEmpty()) toast("WARNING: map has no OD pairs - no traffic will spawn");
     }
 
     private void rebuildIndexes(RoadGraph g) {
-        edges.clear(); nodes.clear(); nodeRadius.clear();
-        java.util.Set<String> ids = new java.util.HashSet<>();
-        for (Edge e : g.edges()) ids.add(e.from() + "|" + e.to());
+        edges.clear(); nodes.clear(); roads.clear();
+        for (Edge e : g.edges()) edges.put(e.id(), new EdgeData(e));
+        for (Node n : g.nodes()) nodes.put(n.id(), n);
+        Set<String> seen = new HashSet<>();
         for (Edge e : g.edges()) {
-            boolean dual = ids.contains(e.to() + "|" + e.from());
-            EdgeData d = new EdgeData(e, dual, roadW);
-            edges.put(e.id(), d);
-            float r = d.bodyW / 2f + (dual ? 1.2f : 0f) + 2f;
-            nodeRadius.merge(e.from(), r, Math::max);
-            nodeRadius.merge(e.to(), r, Math::max);
+            String key = e.from().compareTo(e.to()) <= 0 ? e.from() + "|" + e.to() : e.to() + "|" + e.from();
+            if (!seen.add(key)) continue;
+            EdgeData a = edges.get(e.id());
+            EdgeData b = null;
+            for (Edge o : g.edges())
+                if (o.from().equals(e.to()) && o.to().equals(e.from())) { b = edges.get(o.id()); break; }
+            roads.add(new Road(a, b));
         }
-        for (Node n : g.nodes()) { nodes.put(n.id(), n); nodeRadius.putIfAbsent(n.id(), 8f); }
     }
 
     private void fitView(RoadGraph g) {
@@ -327,11 +363,11 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         camera.update();
     }
 
-    // ---------- render ----------
+    // ---------------- render ----------------
     @Override public void render(float delta) {
         worldVp.apply(false);
-        Color b = bg();
-        Gdx.gl.glClearColor(b.r, b.g, b.b, 1);
+        Theme t = th();
+        Gdx.gl.glClearColor(t.land.r, t.land.g, t.land.b, 1);
         Gdx.gl.glClear(GL20.GL_COLOR_BUFFER_BIT);
 
         boolean paused = engine.settings().paused();
@@ -355,253 +391,163 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         for (EdgeSnap e : snap.edges()) es.put(e.id(), e);
 
         float ppm = worldVp.getScreenWidth() / (1920f * zoom);
-        float[] w = lodMode == 0 ? lodWeights(ppm) : forced(lodMode - 1);
+        float zs = MathUtils.clamp((float) Math.pow(ppm / 0.3, 0.35), 0.8f, 2.0f);
 
         shapes.setProjectionMatrix(camera.combined);
-        Gdx.gl.glLineWidth(2);
 
-        // grid
+        // ---- landuse decor ----
+        shapes.begin(ShapeRenderer.ShapeType.Filled);
+        shapes.setColor(t.water);
+        for (int i = 0; i < decor.water.length; i += 6)
+            shapes.triangle(decor.water[i], decor.water[i + 1], decor.water[i + 2], decor.water[i + 3], decor.water[i + 4], decor.water[i + 5]);
+        for (float[] ci : decor.waterCircles) shapes.circle(ci[0], ci[1], ci[2], 48);
+        shapes.setColor(t.park);
+        for (int i = 0; i < decor.park.length; i += 6)
+            shapes.triangle(decor.park[i], decor.park[i + 1], decor.park[i + 2], decor.park[i + 3], decor.park[i + 4], decor.park[i + 5]);
+        for (float[] ci : decor.parkCircles) shapes.circle(ci[0], ci[1], ci[2], 48);
+        shapes.setColor(t.block);
+        for (float[] r : decor.blocks) shapes.rect(r[0], r[1], r[2], r[3]);
+        shapes.end();
+
+        // ---- roads: casing pass then fill pass ----
+        shapes.begin(ShapeRenderer.ShapeType.Filled);
+        for (Road r : roads) {
+            EdgeSnap sa = es.get(r.a.edge.id());
+            EdgeSnap sb = r.b != null ? es.get(r.b.edge.id()) : null;
+            boolean removed = state(sa) == EdgeState.REMOVED && (sb == null || state(sb) == EdgeState.REMOVED);
+            if (removed) tmp.set(t.caseL).mul(1, 1, 1, 0.45f);
+            else tmp.set(casing(t, r));
+            shapes.setColor(tmp);
+            strokePoly(r.a, (r.px * roadW * zs + 2.6f) / ppm);
+        }
+        for (Road r : roads) {
+            EdgeSnap sa = es.get(r.a.edge.id());
+            EdgeSnap sb = r.b != null ? es.get(r.b.edge.id()) : null;
+            boolean removed = state(sa) == EdgeState.REMOVED && (sb == null || state(sb) == EdgeState.REMOVED);
+            if (removed) continue;
+            boolean closing = state(sa) == EdgeState.CLOSING || state(sb) == EdgeState.CLOSING;
+            tmp.set(fill(t, r));
+            if (closing) tmp.set(0xffb300ff);
+            else if (trafficOn && heat > 0) {
+                EdgeSnap live = sa != null && sa.count() > 0 ? sa : sb;
+                if (live != null && live.count() > 0) {
+                    float ratio = MathUtils.clamp((float) (live.meanSpeedMps() / (r.a.edge.kph() / 3.6)), 0f, 1f);
+                    tmp2.set(trafficColor(ratio, live.jamCount() > 0));
+                    tmp.lerp(tmp2, heat);
+                }
+            }
+            shapes.setColor(tmp);
+            strokePoly(r.a, (r.px * roadW * zs) / ppm);
+        }
+        // signal heads
+        if (heads && ppm > 0.22f) {
+            for (SignalSnap ss : snap.signals()) {
+                EdgeData d = edges.get(ss.approachEdgeId()); if (d == null) continue;
+                float[] p = pointAt(d, d.len - 8f);
+                shapes.setColor(ss.green() ? HFREE : HJAM);
+                shapes.circle(p[0], p[1], 2.2f / ppm, 12);
+            }
+        }
+        // ---- cars: halo + dot ----
+        float carR = MathUtils.clamp(2.6f * carScale * zs, 2.0f, 7f) / ppm;
+        for (CarSnap car : snap.cars()) {
+            if (car.state() == CarState.PARKED) {
+                Node n = nodes.get(car.parkedNodeId()); if (n == null) continue;
+                float x = (float) n.x() + 18 + (car.parkSlot() % 8) * 7f;
+                float y = (float) n.y() + 18 + (car.parkSlot() / 8) * 6f;
+                shapes.setColor(HPARK);
+                shapes.rect(x, y, carR * 1.6f, carR * 1.2f);
+                continue;
+            }
+            EdgeData d = edges.get(car.edgeId()); if (d == null) continue;
+            float pos = MathUtils.clamp((float) (car.prevPosM() + (car.posM() - car.prevPosM()) * alpha), 0f, d.len);
+            float[] p = pointAt(d, pos);
+            float ang = angleAt(d, pos);
+            Road rr = roadOf(d);
+            float half = (rr.px * roadW * zs * 0.5f - 1f) / ppm;
+            float off = MathUtils.clamp((car.lane() - (d.edge.lanes() - 1) / 2f) * 3.3f, -half, half);
+            float x = p[0] - (float) Math.sin(ang) * off;
+            float y = p[1] + (float) Math.cos(ang) * off;
+            shapes.setColor(t.carHalo);
+            shapes.circle(x, y, carR + 1.1f / ppm, 12);
+            if (car.flashTicks() > 0) tmp.set(HSHOCK);
+            else if (car.state() == CarState.STRANDED) tmp.set(0xff2d78ff);
+            else tmp.set(t.car);
+            shapes.setColor(tmp);
+            shapes.circle(x, y, carR, 12);
+        }
+        shapes.end();
+
+        // ---- line overlays: grid, shocks, flash rings, draw preview ----
+        shapes.begin(ShapeRenderer.ShapeType.Line);
         if (grid) {
-            shapes.begin(ShapeRenderer.ShapeType.Line);
-            tmp.set(dim()).mul(1, 1, 1, 0.10f); shapes.setColor(tmp);
+            tmp.set(t.grid); shapes.setColor(tmp);
             float step = 250f;
             Bounds bb = graph.worldBounds();
             for (float x = (float) Math.floor(bb.minX() / step) * step; x <= bb.maxX(); x += step)
                 shapes.line(x, (float) bb.minY(), x, (float) bb.maxY());
             for (float y = (float) Math.floor(bb.minY() / step) * step; y <= bb.maxY(); y += step)
                 shapes.line((float) bb.minX(), y, (float) bb.maxX(), y);
-            shapes.end();
         }
-
-        // pass 1: casings (curbs)
-        shapes.begin(ShapeRenderer.ShapeType.Filled);
-        for (EdgeData d : edges.values()) {
-            EdgeSnap s = es.get(d.edge.id());
-            EdgeState st = s == null ? EdgeState.OPEN : s.state();
-            if (st == EdgeState.REMOVED) { tmp.set(curb()).mul(1, 1, 1, 0.25f); }
-            else tmp.set(curb());
-            shapes.setColor(tmp);
-            strokePoly(d, d.bodyW + 2.6f);
-        }
-        // pass 2: asphalt
-        for (EdgeData d : edges.values()) {
-            EdgeSnap s = es.get(d.edge.id());
-            EdgeState st = s == null ? EdgeState.OPEN : s.state();
-            if (st == EdgeState.REMOVED) continue;
-            tmp.set(asphalt());
-            if (st == EdgeState.CLOSING) tmp.lerp(busy(), 0.45f);
-            else if (s != null && heat > 0) {
-                float t = MathUtils.clamp((float) (s.flowVph() / 4000f), 0f, 1f);
-                tmp.lerp(t < 0.5f ? free() : jam(), heat * 0.22f * t);
-            }
-            shapes.setColor(tmp);
-            strokePoly(d, d.bodyW);
-        }
-        // junction discs
-        for (Node n : nodes.values()) {
-            float r = nodeRadius.getOrDefault(n.id(), 8f);
-            shapes.setColor(asphalt());
-            shapes.circle((float) n.x(), (float) n.y(), r, 24);
-            tmp.set(curb()); shapes.setColor(tmp);
-            shapes.circle((float) n.x(), (float) n.y(), r + 1.2f, 24);
-            shapes.setColor(asphalt());
-            shapes.circle((float) n.x(), (float) n.y(), r, 24);
-        }
-        shapes.end();
-
-        // pass 3: lane markings (dashed) + edge lines
-        if (marks && ppm > 0.05) {
-            shapes.begin(ShapeRenderer.ShapeType.Filled);
-            for (EdgeData d : edges.values()) {
-                EdgeSnap s = es.get(d.edge.id());
-                if (s != null && s.state() == EdgeState.REMOVED) continue;
-                tmp.set(dash()).mul(1, 1, 1, 0.5f); shapes.setColor(tmp);
-                int lanes = d.edge.lanes();
-                for (int l = 1; l < lanes; l++)
-                    dashed(d, (l - lanes / 2f) * LANE_W * roadW, 0.35f * roadW, 6f, 6f, snap.simTime());
-                if (lanes == 1) dashed(d, 0, 0.3f * roadW, 6f, 8f, snap.simTime());
-                if (ppm > 0.18) {
-                    tmp.set(dash()).mul(1, 1, 1, 0.28f); shapes.setColor(tmp);
-                    solidOffset(d, d.bodyW / 2f - 0.4f, 0.3f);
-                    solidOffset(d, -d.bodyW / 2f + 0.4f, 0.3f);
-                }
-            }
-            shapes.end();
-        }
-
-        // flow ribbons (LOD 0)
-        if (w[0] > 0.02f) {
-            shapes.begin(ShapeRenderer.ShapeType.Filled);
-            for (EdgeData d : edges.values()) {
-                EdgeSnap s = es.get(d.edge.id());
-                if (s == null || s.state() == EdgeState.REMOVED) continue;
-                float ratio = MathUtils.clamp((float) (s.meanSpeedMps() / (d.edge.kph() / 3.6)), 0f, 1f);
-                tmp.set(jam()).lerp(free(), ratio).mul(1, 1, 1, 0.85f * w[0]);
-                shapes.setColor(tmp);
-                strokePoly(d, (3f + (float) s.flowVph() / 260f) / ppm);
-            }
-            shapes.end();
-        }
-
-        // shockwaves
-        shapes.begin(ShapeRenderer.ShapeType.Line);
         for (Shock s : shocks) {
             double age = snap.simTime() - s.t0;
             float front = (float) (age / 0.3);
             float fade = MathUtils.clamp(1f - (float) (age / 6.5), 0f, 1f);
-            tmp.set(shock()).mul(1, 1, 1, 0.8f * fade); shapes.setColor(tmp);
-            shapes.circle(s.x, s.y, Math.max(1f, front * s.avg), 48);
-            for (Map.Entry<String, Integer> h : s.hops.entrySet()) {
-                if (Math.abs(h.getValue() - front) > 0.55f) continue;
-                Node n = nodes.get(h.getKey()); if (n == null) continue;
-                tmp.set(accent()).mul(1, 1, 1, fade); shapes.setColor(tmp);
-                shapes.circle((float) n.x(), (float) n.y(), nodeRadius.getOrDefault(n.id(), 8f) + 6f, 24);
-            }
+            tmp.set(HSHOCK).mul(1, 1, 1, 0.8f * fade); shapes.setColor(tmp);
+            shapes.circle(s.x, s.y, Math.max(1f, front * s.avg), 64);
         }
-        shapes.end();
-
-        // signal heads
-        if (heads && ppm > 0.22f) {
-            shapes.begin(ShapeRenderer.ShapeType.Filled);
-            for (SignalSnap ss : snap.signals()) {
-                EdgeData d = edges.get(ss.approachEdgeId()); if (d == null) continue;
-                float[] p = pointAt(d, d.len - 10f);
-                shapes.setColor(ss.green() ? free() : jam());
-                shapes.circle(p[0], p[1], Math.max(1.5f, 2.2f / ppm * 0.2f + 1.5f), 12);
-            }
-            shapes.end();
-        }
-
-        // ---------- vehicles ----------
-        batch.setProjectionMatrix(camera.combined);
-        batch.begin();
-        float carL = Math.max(4.6f * carScale, 3.2f / ppm);
-        float carW = carL * 0.48f;
-        // clumps (LOD 1)
-        if (w[1] > 0.02f) {
-            float bin = Math.max(30f, 46f / ppm);
-            for (EdgeData d : edges.values()) {
-                int nb = Math.max(1, (int) Math.ceil(d.len / bin));
-                int[] cnt = new int[nb]; float[] sv = new float[nb];
-                for (CarSnap car : snap.cars()) {
-                    if (!d.edge.id().equals(car.edgeId()) || car.state() == CarState.PARKED) continue;
-                    int i = MathUtils.clamp((int) (car.posM() / bin), 0, nb - 1);
-                    cnt[i]++; sv[i] += (float) car.speedMps();
-                }
-                for (int i = 0; i < nb; i++) {
-                    if (cnt[i] == 0) continue;
-                    float[] p = pointAt(d, (i + 0.5f) * bin);
-                    float ratio = MathUtils.clamp((sv[i] / cnt[i]) / (float) (d.edge.kph() / 3.6), 0f, 1f);
-                    tmp.set(jam()).lerp(free(), ratio).mul(1, 1, 1, w[1]);
-                    batch.setColor(tmp);
-                    float pl = Math.min(bin * 0.8f, 60f / ppm), pw = (4f + (float) Math.sqrt(cnt[i]) * 2.4f) / ppm;
-                    batch.draw(carTex, p[0] - pl / 2, p[1] - pw / 2, pl, pw);
-                }
-            }
-        }
-        // pips (LOD 2) + full cars (LOD 3)
-        int pipEvery = 3;
-        int idx = 0;
-        for (CarSnap car : snap.cars()) {
-            if (car.state() == CarState.PARKED) {
-                Node n = nodes.get(car.parkedNodeId()); if (n == null) continue;
-                float x = (float) n.x() + 20 + (car.parkSlot() % 8) * 8f * carScale;
-                float y = (float) n.y() + 20 + (car.parkSlot() / 8) * 6f * carScale;
-                tmp.set(parkedC()).mul(1, 1, 1, 0.7f); batch.setColor(tmp);
-                batch.draw(carTex, x, y, carL * 0.8f, carW * 0.8f);
-                continue;
-            }
-            EdgeData d = edges.get(car.edgeId()); if (d == null) continue;
-            idx++;
-            boolean pip = w[2] > 0.02f && w[3] < 0.98f && (idx % pipEvery != 0);
-            float a = pip ? w[2] : w[3];
-            if (a < 0.02f) continue;
-            float pos = MathUtils.clamp((float) (car.prevPosM() + (car.posM() - car.prevPosM()) * alpha), 0f, d.len);
-            float[] p = pointAt(d, pos);
-            float ang = angleAt(d, pos);
-            float off = (car.lane() - (d.edge.lanes() - 1) / 2f) * LANE_W * roadW;
-            float x = p[0] - (float) Math.sin(ang) * off;
-            float y = p[1] + (float) Math.cos(ang) * off;
-            if (car.flashTicks() > 0) tmp.set(shock());
-            else if (car.state() == CarState.STRANDED) tmp.set(busy());
-            else {
-                float ratio = MathUtils.clamp((float) (car.speedMps() / (d.edge.kph() / 3.6)), 0f, 1f);
-                tmp.set(jam()).lerp(free(), ratio);
-            }
-            tmp.a = a; batch.setColor(tmp);
-            float L = pip ? carL * 0.55f : carL, W = pip ? carW * 0.6f : carW;
-            batch.draw(carTex, x - L / 2, y - W / 2, L / 2, W / 2, L, W, 1, 1,
-                (float) Math.toDegrees(ang), 0, 0, 1, 1, false, false);
-            if (!pip && ppm > 0.9f) {
-                tmp.set(dash()).mul(1, 1, 1, 0.5f * a); batch.setColor(tmp);
-                batch.draw(carTex, x - L * 0.1f, y - W * 0.28f, L * 0.28f, W * 0.56f);
-            }
-        }
-        // labels
-        if (labels && ppm > 0.07f) {
-            font.setColor(text());
-            font.getData().setScale(Math.max(0.4f, 12f / ppm / 15f));
-            for (Node n : nodes.values())
-                font.draw(batch, n.name(), (float) n.x() + 12f, (float) n.y() + nodeRadius.getOrDefault(n.id(), 8f) + 14f);
-        }
-        batch.end();
-
-        // draw-tool preview
         if (drawNodeA != null && nodes.containsKey(drawNodeA) && mouseScreen.x >= 0) {
             Node a = nodes.get(drawNodeA);
             worldVp.unproject(tmpV.set(mouseScreen));
-            shapes.begin(ShapeRenderer.ShapeType.Filled);
-            shapes.setColor(free());
-            shapes.rectLine((float) a.x(), (float) a.y(), tmpV.x, tmpV.y, 1.6f);
-            shapes.end();
+            shapes.setColor(HFREE);
+            shapes.line((float) a.x(), (float) a.y(), tmpV.x, tmpV.y);
         }
+        shapes.end();
 
         hudVp.apply();
-        drawHud(snap, ppm, w);
+        drawHud(snap, ppm);
         if (exportPngRequested) { exportPngRequested = false; savePng(); }
     }
 
-    private static float[] forced(int level) {
-        float[] w = new float[4]; w[MathUtils.clamp(level, 0, 3)] = 1; return w;
+    private static EdgeState state(EdgeSnap s) { return s == null ? EdgeState.OPEN : s.state(); }
+
+    private Color casing(Theme t, Road r) {
+        int cls = Math.max(r.a.cls, r.b != null ? r.b.cls : 0);
+        return cls == 2 ? t.caseH : cls == 1 ? t.caseM : t.caseL;
+    }
+
+    private Color fill(Theme t, Road r) {
+        int cls = Math.max(r.a.cls, r.b != null ? r.b.cls : 0);
+        return cls == 2 ? t.fillH : cls == 1 ? t.fillM : t.fillL;
+    }
+
+    private static Color trafficColor(float ratio, boolean jam) {
+        if (jam || ratio < 0.15f) return new Color(0x8e1b1bff);
+        if (ratio < 0.4f) return new Color(0xe53935ff);
+        if (ratio < 0.7f) return new Color(0xff974dff);
+        return new Color(0x43a047ff);
+    }
+
+    private Road roadOf(EdgeData d) {
+        for (Road r : roads) if (r.a == d || r.b == d) return r;
+        return new Road(d, null);
     }
 
     private void strokePoly(EdgeData d, float width) {
         for (int i = 0; i < d.xs.length - 1; i++)
             shapes.rectLine(d.xs[i], d.ys[i], d.xs[i + 1], d.ys[i + 1], width);
         for (int i = 1; i < d.xs.length - 1; i++)
-            shapes.circle(d.xs[i], d.ys[i], width / 2f, 12);
+            shapes.circle(d.xs[i], d.ys[i], width / 2f, 16);
+        shapes.circle(d.xs[0], d.ys[0], width / 2f, 16);
+        shapes.circle(d.xs[d.xs.length - 1], d.ys[d.ys.length - 1], width / 2f, 16);
     }
 
-    private void solidOffset(EdgeData d, float off, float wdt) {
-        for (int i = 0; i < d.xs.length - 1; i++) {
-            float dx = d.xs[i + 1] - d.xs[i], dy = d.ys[i + 1] - d.ys[i];
-            float l = (float) Math.hypot(dx, dy); if (l < 1e-6) continue;
-            float nx = dy / l * off, ny = -dx / l * off;
-            shapes.rectLine(d.xs[i] + nx, d.ys[i] + ny, d.xs[i + 1] + nx, d.ys[i + 1] + ny, wdt);
-        }
-    }
-
-    private void dashed(EdgeData d, float off, float wdt, float dashLen, float gap, double time) {
-        float phase = (float) ((time * 6) % (dashLen + gap));
-        for (float s = -phase; s < d.len; s += dashLen + gap) {
-            float a = Math.max(0, s), b2 = Math.min(d.len, s + dashLen);
-            if (b2 <= a) continue;
-            float[] p1 = pointAtOff(d, a, off), p2 = pointAtOff(d, b2, off);
-            shapes.rectLine(p1[0], p1[1], p2[0], p2[1], wdt);
-        }
-    }
-
-    private float[] pointAt(EdgeData d, float pos) { return pointAtOff(d, pos, 0); }
-
-    private float[] pointAtOff(EdgeData d, float pos, float off) {
+    private float[] pointAt(EdgeData d, float pos) {
         pos = MathUtils.clamp(pos, 0f, d.len);
         int i = 0;
         while (i < d.cum.length - 2 && d.cum[i + 1] < pos) i++;
-        float seg = Math.max(1e-6f, d.cum[i + 1] - d.cum[i]);
-        float t = (pos - d.cum[i]) / seg;
-        float dx = d.xs[i + 1] - d.xs[i], dy = d.ys[i + 1] - d.ys[i];
-        float l = (float) Math.hypot(dx, dy); if (l < 1e-6) { dx = 1; dy = 0; l = 1; }
-        return new float[] { d.xs[i] + dx * t + dy / l * off, d.ys[i] + dy * t - dx / l * off };
+        float t = (pos - d.cum[i]) / Math.max(1e-6f, d.cum[i + 1] - d.cum[i]);
+        return new float[] { d.xs[i] + (d.xs[i + 1] - d.xs[i]) * t, d.ys[i] + (d.ys[i + 1] - d.ys[i]) * t };
     }
 
     private float angleAt(EdgeData d, float pos) {
@@ -611,41 +557,69 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         return (float) Math.atan2(d.ys[i + 1] - d.ys[i], d.xs[i + 1] - d.xs[i]);
     }
 
-    // ---------- HUD ----------
-    private void drawHud(WorldSnapshot snap, float ppm, float[] w) {
+    // ---------------- HUD ----------------
+    private void drawHud(WorldSnapshot snap, float ppm) {
         shapes.setProjectionMatrix(hudCam.combined);
         batch.setProjectionMatrix(hudCam.combined);
         font.getData().setScale(1.25f);
         Metrics m = snap.metrics();
+        Theme t = th();
 
         shapes.begin(ShapeRenderer.ShapeType.Filled);
-        shapes.setColor(panel());
+        shapes.setColor(HPANEL);
         shapes.rect(0, 1080 - TOP_H, 1920, TOP_H);
         shapes.rect(0, 0, RAIL_W, 1080 - TOP_H);
         shapes.rect(0, 0, 1920, BOT_H);
-        shapes.setColor(curb());
+        shapes.setColor(HBUTTON);
         for (Rectangle r : new Rectangle[] { btnPause, btnFit, btnPng, btnJson }) shapes.rect(r.x, r.y, r.width, r.height);
         for (int i = 0; i < 5; i++) {
-            shapes.setColor(MAP_IDS[i].equals(mapSource) ? accent() : curb());
+            shapes.setColor(MAP_IDS[i].equals(mapSource) ? HACC : HBUTTON);
             shapes.rect(mapRows[i].x, mapRows[i].y, mapRows[i].width, mapRows[i].height);
-            if (MAP_IDS[i].equals(mapSource)) { shapes.setColor(panel()); shapes.rect(mapRows[i].x + 2, mapRows[i].y + 2, mapRows[i].width - 4, mapRows[i].height - 4); }
+            if (MAP_IDS[i].equals(mapSource)) { shapes.setColor(HPANEL); shapes.rect(mapRows[i].x + 2, mapRows[i].y + 2, mapRows[i].width - 4, mapRows[i].height - 4); }
         }
-        for (Rectangle r : cityRows) { shapes.setColor(curb()); shapes.rect(r.x, r.y, r.width, r.height); }
+        for (Rectangle r : cityRows) { shapes.setColor(HBUTTON); shapes.rect(r.x, r.y, r.width, r.height); }
         for (int i = 0; i < 4; i++) {
-            boolean on = i == 0 ? marks : i == 1 ? labels : i == 2 ? grid : heads;
-            shapes.setColor(on ? accent() : curb());
+            boolean on = i == 0 ? trafficOn : i == 1 ? labels : i == 2 ? grid : heads;
+            shapes.setColor(on ? HACC : HBUTTON);
             shapes.rect(togRows[i].x + togRows[i].width - 40, togRows[i].y + 3, 34, 16);
-            shapes.setColor(panel());
+            shapes.setColor(HPANEL);
             shapes.circle(togRows[i].x + togRows[i].width - (on ? 14 : 32), togRows[i].y + 11, 6, 12);
         }
-        for (Rectangle r : new Rectangle[] { cycPal, cycLod, actStep, actReset }) { shapes.setColor(curb()); shapes.rect(r.x, r.y, r.width, r.height); }
+        for (Rectangle r : new Rectangle[] { cycTheme, actWarm, actStep, actReset }) { shapes.setColor(HBUTTON); shapes.rect(r.x, r.y, r.width, r.height); }
         for (Slider s : sliders) drawSliderTrack(s);
         drawSliderTrack(heatSlider);
-        if (inspectKind != 0) { shapes.setColor(panel()); shapes.rect(RAIL_W + 10, BOT_H + 10, 640, 150); }
+        if (inspectKind != 0) { shapes.setColor(HPANEL); shapes.rect(RAIL_W + 10, BOT_H + 10, 640, 150); }
         shapes.end();
 
         batch.begin();
-        font.setColor(text());
+        // world labels with halo, fixed pixel size
+        if (labels && ppm > 0.06f) {
+            font.getData().setScale(1.0f);
+            List<float[]> placed = new ArrayList<>();
+            for (Node n : nodes.values()) {
+                String name = n.name();
+                if (name == null || name.isEmpty()) continue;
+                boolean major = n.signalised() || name.startsWith("Jct") == false;
+                if (ppm < 0.35 && !major) continue;
+                if (ppm < 0.15 && name.startsWith("Jct")) continue;
+                tmpV.set((float) n.x(), (float) n.y());
+                worldVp.project(tmpV);
+                hudVp.unproject(tmpV);
+                float lx = tmpV.x + 8, ly = tmpV.y + 14;
+                if (lx < RAIL_W || lx > 1900 || ly < BOT_H || ly > 1080 - TOP_H) continue;
+                boolean clash = false;
+                for (float[] p : placed) if (Math.abs(p[0] - lx) < 90 && Math.abs(p[1] - ly) < 18) { clash = true; break; }
+                if (clash) continue;
+                placed.add(new float[] { lx, ly });
+                font.setColor(t.halo);
+                for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++)
+                    if (dx != 0 || dy != 0) font.draw(batch, name, lx + dx, ly + dy);
+                font.setColor(t.label);
+                font.draw(batch, name, lx, ly);
+            }
+            font.getData().setScale(1.25f);
+        }
+        font.setColor(HTEXT);
         font.draw(batch, String.format("FlowCity  |  %s  |  tick %d  |  cars %d  |  commute %s min  |  thru %.0f/h  |  aborts %d%s",
             graph.name(), snap.tick(), m.activeCars(),
             Double.isNaN(m.measuredCommuteMin()) ? "--" : String.format("%.1f", m.measuredCommuteMin()),
@@ -654,34 +628,32 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         font.draw(batch, "Fit", btnFit.x + 12, btnFit.y + 22);
         font.draw(batch, "PNG", btnPng.x + 12, btnPng.y + 22);
         font.draw(batch, "JSON", btnJson.x + 12, btnJson.y + 22);
-
-        font.setColor(dim());
+        font.setColor(HDIM);
         font.draw(batch, "MAPS", 12, mapRows[0].y + mapRows[0].height + 20);
         for (int i = 0; i < 5; i++) {
-            font.setColor(MAP_IDS[i].equals(mapSource) ? accent() : text());
+            font.setColor(MAP_IDS[i].equals(mapSource) ? HACC : HTEXT);
             font.draw(batch, MAP_NAMES[i], mapRows[i].x + 8, mapRows[i].y + 18);
         }
-        font.setColor(dim());
+        font.setColor(HDIM);
         font.draw(batch, fetching ? "LIVE OSM (fetching...)" : "LIVE OSM (cache-first)", 12, cityRows[0].y + cityRows[0].height + 20);
-        font.setColor(text());
+        font.setColor(HTEXT);
         for (int i = 0; i < 4; i++) font.draw(batch, CITY_NAMES[i], cityRows[i].x + 8, cityRows[i].y + 18);
         for (Slider s : sliders) drawSliderText(s);
         drawSliderText(heatSlider);
-        font.setColor(text());
-        String[] togNames = { "Lane markings", "Place labels", "Grid", "Signal heads" };
+        font.setColor(HTEXT);
+        String[] togNames = { "Traffic layer", "Place labels", "Grid", "Signal heads" };
         for (int i = 0; i < 4; i++) font.draw(batch, togNames[i], togRows[i].x + 8, togRows[i].y + 17);
-        font.draw(batch, PALETTE_NAMES[palIdx], cycPal.x + 8, cycPal.y + 18);
-        font.draw(batch, lodMode == 0 ? "LOD auto" : "LOD " + (lodMode - 1), cycLod.x + 8, cycLod.y + 18);
+        font.draw(batch, THEME_NAMES[themeIdx], cycTheme.x + 8, cycTheme.y + 18);
+        font.draw(batch, "Warm +30s", actWarm.x + 8, actWarm.y + 18);
         font.draw(batch, "Step", actStep.x + 8, actStep.y + 19);
         font.draw(batch, "Reset map", actReset.x + 8, actReset.y + 19);
-
-        font.setColor(accent());
+        font.setColor(HACC);
         font.draw(batch, "Tool: " + tool + "  (V/D/B)", RAIL_W + 14, 1080 - 66);
-        font.setColor(dim());
-        font.draw(batch, String.format("zoom %.3f  LOD %.0f%%  graph v%d  demand %.0f/h",
-            zoom, (w[2] + w[3]) * 100, snap.graphVersion(), engine.settings().demandVph()), RAIL_W + 14, 1080 - 88);
+        font.setColor(HDIM);
+        font.draw(batch, String.format("zoom %.3f  cars %d  graph v%d  demand %.0f/h",
+            zoom, m.activeCars(), snap.graphVersion(), engine.settings().demandVph()), RAIL_W + 14, 1080 - 88);
         font.draw(batch, "drag pan | wheel zoom | F fit | Space pause | click inspect", RAIL_W + 14, BOT_H - 8);
-        font.setColor(text());
+        font.setColor(HTEXT);
         font.draw(batch, ticker, 1150, BOT_H - 8);
         if (graph.attribution() != null && graph.attribution().contains("OpenStreetMap"))
             font.draw(batch, "(c) OpenStreetMap contributors", 1560, BOT_H - 8);
@@ -689,21 +661,20 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             float ly = BOT_H + 145;
             for (String line : inspectorLines(snap)) { font.draw(batch, line, RAIL_W + 22, ly); ly -= 24; }
         }
-        if (System.currentTimeMillis() < toastUntilMs) { font.setColor(accent()); font.draw(batch, toast, 760, 1080 - 66); }
+        if (System.currentTimeMillis() < toastUntilMs) { font.setColor(HACC); font.draw(batch, toast, 760, 1080 - 66); }
         batch.end();
     }
 
     private void drawSliderTrack(Slider s) {
-        shapes.setColor(curb()); shapes.rect(s.track.x, s.track.y + 8, s.track.width, 4);
-        shapes.setColor(accent()); shapes.rect(s.track.x, s.track.y + 8, s.track.width * s.t(), 4);
+        shapes.setColor(HBUTTON); shapes.rect(s.track.x, s.track.y + 8, s.track.width, 4);
+        shapes.setColor(HACC); shapes.rect(s.track.x, s.track.y + 8, s.track.width * s.t(), 4);
         shapes.circle(s.track.x + s.track.width * s.t(), s.track.y + 10, 7, 14);
     }
 
     private void drawSliderText(Slider s) {
-        font.setColor(dim()); font.draw(batch, s.label, s.track.x, s.track.y + 34);
-        font.setColor(text());
-        String v = String.format(s.fmt, s.get.get());
-        font.draw(batch, v, s.track.x + s.track.width - 70, s.track.y + 34);
+        font.setColor(HDIM); font.draw(batch, s.label, s.track.x, s.track.y + 34);
+        font.setColor(HTEXT);
+        font.draw(batch, String.format(s.fmt, s.get.get()), s.track.x + s.track.width - 70, s.track.y + 34);
     }
 
     private List<String> inspectorLines(WorldSnapshot snap) {
@@ -715,7 +686,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             for (EdgeSnap s : snap.edges()) if (s.id().equals(inspectId))
                 out.add(String.format("%s  flow %.0f/h  cars %d/%d  %.1f km/h  lat %.2f min",
                     s.state(), s.flowVph(), s.count(), s.jamCount(), s.meanSpeedMps() * 3.6, s.latencyMin()));
-            out.add(String.format("%d lanes  %d km/h  %.0f m  %s", d.edge.lanes(), (int) d.edge.kph(), d.edge.lengthM(), d.dual ? "dual carriageway" : "single"));
+            out.add(String.format("%d lanes  %d km/h  %.0f m", d.edge.lanes(), (int) d.edge.kph(), d.edge.lengthM()));
         } else if (inspectKind == 2) {
             for (CarSnap car : snap.cars()) if (String.valueOf(car.id()).equals(inspectId)) {
                 out.add("CAR #" + car.id() + "  " + car.state());
@@ -734,7 +705,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         return out;
     }
 
-    // ---------- input ----------
+    // ---------------- input ----------------
     @Override public boolean keyDown(int keycode) {
         float step = 120f * zoom;
         switch (keycode) {
@@ -776,11 +747,11 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         for (int i = 0; i < 5; i++) if (mapRows[i].contains(hx, hy)) { loadSource(MAP_IDS[i]); return true; }
         for (int i = 0; i < 4; i++) if (cityRows[i].contains(hx, hy)) { fetchCity(i); return true; }
         for (int i = 0; i < 4; i++) if (togRows[i].contains(hx, hy)) {
-            if (i == 0) marks = !marks; else if (i == 1) labels = !labels; else if (i == 2) grid = !grid; else heads = !heads;
+            if (i == 0) trafficOn = !trafficOn; else if (i == 1) labels = !labels; else if (i == 2) grid = !grid; else heads = !heads;
             return true;
         }
-        if (cycPal.contains(hx, hy)) { palIdx = (palIdx + 1) % 3; return true; }
-        if (cycLod.contains(hx, hy)) { lodMode = (lodMode + 1) % 5; return true; }
+        if (cycTheme.contains(hx, hy)) { themeIdx = (themeIdx + 1) % THEMES.length; return true; }
+        if (actWarm.contains(hx, hy)) { engine.runTicks(PREWARM_TICKS); toast("Warmed +30 sim-seconds"); return true; }
         if (actStep.contains(hx, hy)) { engine.runTicks(1); return true; }
         if (actReset.contains(hx, hy)) { loadSource(mapSource); return true; }
         for (Slider s : sliders) if (s.track.contains(hx, hy)) { activeSlider = s; applySlider(s, hx); return true; }
@@ -867,7 +838,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
     }
 
-    // ---------- map sources ----------
+    // ---------------- map sources ----------------
     private void loadSource(String id) {
         mapSource = id;
         switch (id) {
@@ -911,7 +882,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
         }, "osm-fetch-" + id).start();
     }
 
-    // ---------- export ----------
+    // ---------------- export ----------------
     private void savePng() {
         try {
             int w = Gdx.graphics.getBackBufferWidth(), h = Gdx.graphics.getBackBufferHeight();
@@ -939,7 +910,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
 
     private void toast(String msg) { toast = msg; toastUntilMs = System.currentTimeMillis() + 3500; }
 
-    // ---------- lifecycle ----------
+    // ---------------- lifecycle ----------------
     @Override public void show() { Gdx.input.setInputProcessor(this); }
     @Override public void resize(int width, int height) { worldVp.update(width, height, false); hudVp.update(width, height, true); }
     @Override public void pause() { }
