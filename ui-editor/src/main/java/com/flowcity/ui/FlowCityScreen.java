@@ -878,6 +878,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
             case "bend" -> engine.submit(new Command.LoadMap(SyntheticMaps.riverBend()));
             default -> { }
         }
+        engine.runTicks(1);
     }
 
     private void loadRiverside() {
@@ -902,7 +903,7 @@ public class FlowCityScreen extends InputAdapter implements Screen {
                 Path cache = dir.resolve(id + ".json");
                 MapLoader loader = new MapLoader();
                 Command.LoadMap cmd = Files.exists(cache) ? loader.load(cache) : loader.fetchAndLoad(bbox, cache);
-                Gdx.app.postRunnable(() -> { mapSource = id; engine.submit(cmd); toast("Loaded " + name); });
+                Gdx.app.postRunnable(() -> { mapSource = id; engine.submit(cmd); engine.runTicks(1); toast("Loaded " + name); });
             } catch (Exception e) {
                 Gdx.app.error("OSM", "fetch failed " + id, e);
                 Gdx.app.postRunnable(() -> toast("Fetch failed (offline?): " + name));

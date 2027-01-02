@@ -40,4 +40,17 @@ class SyntheticMapsTest {
     @Test void gridCityWorks() { checkMap(SyntheticMaps.gridCity()); }
     @Test void ringCityWorks() { checkMap(SyntheticMaps.ringCity()); }
     @Test void riverBendWorks() { checkMap(SyntheticMaps.riverBend()); }
+
+    @Test void ringSegmentsMeetNodes() {
+        RoadGraph g = SyntheticMaps.ringCity();
+        Map<String, Node> byId = new HashMap<>();
+        for (Node n : g.nodes()) byId.put(n.id(), n);
+        for (Edge e : g.edges()) {
+            if (!e.id().startsWith("OR") && !e.id().startsWith("IR")) continue;
+            Point a = e.polyline().get(0), b = e.polyline().get(e.polyline().size() - 1);
+            Node na = byId.get(e.from()), nb = byId.get(e.to());
+            assertEquals(na.x(), a.x(), 1e-6); assertEquals(na.y(), a.y(), 1e-6);
+            assertEquals(nb.x(), b.x(), 1e-6); assertEquals(nb.y(), b.y(), 1e-6);
+        }
+    }
 }

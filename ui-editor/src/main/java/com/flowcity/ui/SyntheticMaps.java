@@ -84,14 +84,12 @@ public final class SyntheticMaps {
         for (int i = 0; i < outer; i++) b.n("O" + i, oPts.get(i).x(), oPts.get(i).y(), "Outer " + i, i % 4 == 0);
         for (int i = 0; i < inner; i++) b.n("I" + i, iPts.get(i).x(), iPts.get(i).y(), "Inner " + i, true);
         b.n("HUB", 0, 0, "Central Hub", true);
-        List<Point> oSmooth = FlowCityScreen.chaikin(closed(oPts), 2);
-        List<Point> iSmooth = FlowCityScreen.chaikin(closed(iPts), 2);
         for (int i = 0; i < outer; i++) {
-            List<Point> seg = slice(oSmooth, i, outer);
+            List<Point> seg = arc(ro, i * Math.PI * 2 / outer, (i + 1) * Math.PI * 2 / outer, 8);
             b.two("OR" + i, "O" + i, "O" + ((i + 1) % outer), "Ring Rd", 2, 70, seg, bpr(seg, 70, 2));
         }
         for (int i = 0; i < inner; i++) {
-            List<Point> seg = slice(iSmooth, i, inner);
+            List<Point> seg = arc(ri, i * Math.PI * 2 / inner, (i + 1) * Math.PI * 2 / inner, 8);
             b.two("IR" + i, "I" + i, "I" + ((i + 1) % inner), "Inner Ring", 1, 40, seg, bpr(seg, 40, 1));
             List<Point> sp = line(iPts.get(i).x(), iPts.get(i).y(), oPts.get(i * 2).x(), oPts.get(i * 2).y());
             b.two("SP" + i, "I" + i, "O" + (i * 2), "Spoke " + i, 2, 50, sp, bpr(sp, 50, 2));
@@ -154,21 +152,16 @@ public final class SyntheticMaps {
         return b.build("bend", "River Bend", List.of(new OdPair("W", "E", 0.6), new OdPair("E", "W", 0.4)), 4000);
     }
 
-    private static List<Point> closed(List<Point> p) {
-        List<Point> out = new ArrayList<>(p); out.add(p.get(0)); return out;
-    }
-
-    private static List<Point> slice(List<Point> smooth, int i, int n) {
-        int per = (smooth.size() - 1) / n;
-        List<Point> out = new ArrayList<>();
-        int a = i * per, b2 = Math.min(smooth.size() - 1, (i + 1) * per);
-        out.add(smooth.get(a));
-        for (int k = a + 1; k < b2; k++) out.add(smooth.get(k));
-        out.add(smooth.get(b2));
-        return out;
-    }
-
     private static List<Point> rev(List<Point> p) {
         List<Point> out = new ArrayList<>(p); java.util.Collections.reverse(out); return out;
+    }
+
+    private static List<Point> arc(double r, double a0, double a1, int steps) {
+        List<Point> out = new ArrayList<>();
+        for (int k = 0; k <= steps; k++) {
+            double a = a0 + (a1 - a0) * k / steps;
+            out.add(new Point(Math.cos(a) * r, Math.sin(a) * r));
+        }
+        return out;
     }
 }
